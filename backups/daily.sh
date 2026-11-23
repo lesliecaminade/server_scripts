@@ -153,6 +153,10 @@ run_backup() {
     timeout --foreground "$BACKUP_TIMEOUT" bash "$script" || exit_code=$?
     if (( exit_code == 0 )); then
         log "Finished: $name in $(format_duration $((SECONDS - start)))"
+    elif (( exit_code == 75 )); then
+        # The backup script found its target offline. Only used by optional
+        # backups, so this is a skip and not a failure.
+        log "$name skipped: the target is offline (optional backup)"
     elif (( exit_code == 124 )); then
         log "$name stopped after the time limit of $BACKUP_TIMEOUT"
     else

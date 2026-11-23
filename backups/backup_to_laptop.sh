@@ -85,6 +85,22 @@ run_restic_backup() {
     fi
 }
 
+# The laptop is often switched off or asleep (for example in the morning). This
+# backup is optional, so an unreachable laptop is not an error: the script
+# exits with EXIT_TARGET_OFFLINE, which daily.sh logs as a skip.
+EXIT_TARGET_OFFLINE=75
+
+laptop_is_online() {
+    timeout 10 bash -c 'exec 3<>"/dev/tcp/$1/22"' _ "$LAPTOP_HOST" 2>/dev/null
+}
+
+check_laptop_online() {
+    if ! laptop_is_online; then
+        log "Laptop $LAPTOP_HOST is offline, skipping the optional laptop backup"
+        exit "$EXIT_TARGET_OFFLINE"
+    fi
+}
+
 check_last_run() {
     local interval_seconds=86400
     if [[ -f "$LAST_SUCCESS_FILE" ]]; then
@@ -134,6 +150,7 @@ unlock_stale_locks() {
 
 SCRIPT_START=$SECONDS
 check_last_run
+check_laptop_online
 log "Backup to laptop started"
 log "Repository: $REPO"
 log "Paths to back up:"

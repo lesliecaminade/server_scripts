@@ -177,7 +177,8 @@ def check_daily():
     for name in ("Laptop backup", "Backblaze backup"):
         done = [l for l in run_lines if f"Finished: {name}" in l]
         bad = [l for l in run_lines if name in l and ("failed" in l or "stopped after" in l)]
-        lines.append(f"{name}: " + ("ok" if done else ("FAILED" if bad else "not run")))
+        skipped = [l for l in run_lines if f"{name} skipped" in l]
+        lines.append(f"{name}: " + ("ok" if done else ("skipped (offline)" if skipped else ("FAILED" if bad else "not run"))))
     if IN_PROGRESS:
         lines.append("daily.sh is running now. Container and SnapRAID problems are normal until it ends.")
     sections.append(("Daily backup run", lines))
@@ -206,11 +207,12 @@ def check_freshness():
             age = time.time() - os.stat(path).st_mtime
         except OSError:
             lines.append(f"{name}: no success marker found")
-            add(FAIL if "Backblaze" in name else WARN, f"{name}: no record of a successful backup.")
+            if "Backblaze" in name:  # the laptop copy is optional, so no warning for it
+                add(FAIL, f"{name}: no record of a successful backup.")
             continue
         lines.append(f"{name}: last success {age_text(age)}")
-        if age > fail_h * H:
-            add(FAIL if "Backblaze" in name else WARN, f"{name}: last success was {age_text(age)}.")
+        if age > fail_h * H and "Backblaze" in name:  # the laptop copy is optional
+            add(FAIL, f"{name}: last success was {age_text(age)}.")
     # Check the cloud repository directly (read only).
     env = os.environ.copy()
     env.update(load_env(os.path.join(BASE, ".env.b2")))
