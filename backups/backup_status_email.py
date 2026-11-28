@@ -394,6 +394,57 @@ def check_snapraid():
 
 
 # 4. Containers and Immich ---------------------------------------------------
+# Known container problems, matched against the health check output and the
+# last log lines, with what to do about them.
+CONTAINER_HINTS = [
+    (r"checksum failure", "PostgreSQL found damaged data pages in its database. Find the damaged table or index and rebuild it (REINDEX) or restore the database from a backup."),
+    (r"could not read block", "PostgreSQL could not read part of a database file (damaged or truncated file)."),
+    (r"(?i)address already in use|port is already allocated", "Another program already uses one of its ports."),
+    (r"(?i)no space left on device", "A disk is full."),
+    (r"(?i)permission denied", "A file or folder it needs has the wrong permissions."),
+    (r"(?i)no such file or directory|not found.*mount|invalid mount", "A file, folder or mount it needs is missing (is a disk not mounted?)."),
+    (r"(?i)dependency failed|network .* not found", "A container or Docker network it depends on is missing or not running."),
+]
+
+
+def container_reason(name):
+    """One line on why a container is not up, plus a few raw lines as evidence."""
+    rc, out = run(["docker", "inspect", "-f", "{{json .}}", name], timeout=30)
+    if rc != 0:
+        return "the container no longer exists", []
+    try:
+        info = json.loads(out)
+    except ValueError:
+        return "docker inspect gave no readable answer", [out.strip()[:200]]
+    st = info.get("State", {})
+    policy = info.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") or "no"
+    parts, evidence = [], []
+    if st.get("Status") != "running":
+        parts.append(f"{st.get('Status')} with exit code {st.get('ExitCode')} since {str(st.get('FinishedAt', ''))[:19].replace('T', ' ')} UTC")
+        if st.get("OOMKilled"):
+            parts.append("it was killed because it ran out of memory")
+        if st.get("Error"):
+            parts.append("Docker error: " + st["Error"][:200])
+        if st.get("ExitCode") in (137, 143, 255) and not st.get("OOMKilled"):
+            parts.append("this usually means it was stopped or killed from outside (for example a reboot)")
+        if policy == "no":
+            parts.append("its restart policy is 'no', so Docker does not start it after a reboot")
+    health = st.get("Health")
+    if health and st.get("Status") == "running" and health.get("Status") != "healthy":
+        last = (health.get("Log") or [{}])[-1].get("Output", "").strip()
+        parts.append(f"health check {health.get('Status')}" + (": " + " | ".join(last.splitlines())[:200] if last else ""))
+        if last:
+            evidence += ["health check: " + l for l in last.splitlines()[:4]]
+    _, logs = run(["docker", "logs", "--tail", "5", name], timeout=30)
+    evidence += ["log: " + l[:200] for l in logs.strip().splitlines()[-5:]]
+    text = "\n".join(evidence)
+    for pattern, explain in CONTAINER_HINTS:
+        if re.search(pattern, text):
+            parts.append(explain)
+            break
+    return "; ".join(parts) or str(st.get("Status")), evidence
+
+
 def check_containers():
     lines = []
     rc, out = run(["docker", "ps", "-a", "--format", "{{.Names}}|{{.Status}}"], timeout=60)
@@ -403,17 +454,32 @@ def check_containers():
         sections.append(("Containers", lines))
         return
     down = []
+    starting = []
     total = 0
     for row in out.strip().splitlines():
         name, _, status = row.partition("|")
         total += 1
         if not status.startswith("Up"):
             down.append(f"{name} ({status})")
-    lines.append(f"{total - len(down)} of {total} containers are running")
+        elif "(unhealthy)" in status:  # "Up ..." but its own health check fails
+            down.append(f"{name} ({status})")
+        elif "health: starting" in status:
+            starting.append(name)
+    lines.append(f"{total - len(down) - len(starting)} of {total} containers are running and healthy")
     for d in down:
-        lines.append("  Not running: " + d)
-    if down:
-        add(FAIL, f"{len(down)} container(s) not running: " + ", ".join(d.split(" ")[0] for d in down), soft=True)
+        lines.append("  Not running or unhealthy: " + d)
+    for n in starting:
+        lines.append("  Still starting: " + n)
+    # Say why each container is not up, in the problem list and with evidence.
+    why = []
+    for entry in down + starting:
+        name = entry.split(" ")[0]
+        reason, evidence = container_reason(name)
+        level = WARN if name in starting else FAIL
+        add(level, f"Container {name} is not up: {reason}", soft=True)
+        why += [f"{name}: {reason}"] + ["    " + e for e in evidence] + [""]
+    if why:
+        sections.append(("Why containers are not up", why))
     if os.path.exists(STATE_FILE):
         try:
             left = open(STATE_FILE).read().split()
@@ -421,13 +487,19 @@ def check_containers():
             left = []
         if left:
             lines.append("Saved list of stopped containers: " + " ".join(left))
-    try:
-        with urllib.request.urlopen(IMMICH_PING, timeout=10) as r:
-            body = r.read().decode()[:60]
-        lines.append("Immich answers: " + body.strip())
-    except Exception as e:  # noqa: BLE001
-        lines.append(f"Immich does not answer: {e}")
-        add(FAIL, "Immich does not answer on port 2283.", soft=True)
+    # Immich needs a moment after a restart, so ask up to 3 times.
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(IMMICH_PING, timeout=10) as r:
+                body = r.read().decode()[:60]
+            lines.append("Immich answers: " + body.strip())
+            break
+        except Exception as e:  # noqa: BLE001
+            if attempt < 2:
+                time.sleep(10)
+                continue
+            lines.append(f"Immich does not answer: {e}")
+            add(FAIL, "Immich does not answer on port 2283.", soft=True)
     sections.append(("Containers and Immich", lines))
 
 
@@ -449,8 +521,51 @@ def check_disks():
     sections.append(("Disk space", lines))
 
 
+NOTIFY_LOG = os.path.join(LOG_DIR, "laptop_to_server_results.log")
+
+
+def handle_notify():
+    """Called over SSH by the laptop's send_mail.py:
+        --notify SUBJECT [--host HOST] [--result SUCCESS|FAILURE|NOTICE]  (body on stdin)
+    The result is recorded for the daily report. Only a FAILURE sends an email
+    of its own: a success or a notice must not add a second email per day.
+    Without this handler these arguments were ignored and every laptop backup
+    sent a full status report."""
+    def arg(name, default=""):
+        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv and sys.argv.index(name) + 1 < len(sys.argv) else default
+    subject = arg("--notify", "(no subject)")
+    host = arg("--host", "unknown host")
+    result = arg("--result", "NOTICE").upper()
+    body = sys.stdin.read() if not sys.stdin.isatty() else ""
+    with open(NOTIFY_LOG, "a") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {host} {result} {subject}\n")
+    if result == "FAILURE":
+        return send(subject, (body or "(no details)") + "\n")
+    return 0
+
+
+def check_laptop_to_server():
+    """The laptop's own backup to this server (it reports in through --notify)."""
+    try:
+        with open(NOTIFY_LOG, errors="replace") as f:
+            rows = [l.split(" ", 4) for l in f.read().splitlines() if l.strip()]
+    except OSError:
+        sections.append(("Laptop to server backup", ["No result reported yet."]))
+        return
+    rows = [r for r in rows if len(r) >= 4 and r[3] in ("SUCCESS", "FAILURE")]
+    if not rows:
+        sections.append(("Laptop to server backup", ["No result reported yet."]))
+        return
+    last = rows[-1]
+    stamp = datetime.strptime(f"{last[0]} {last[1]}", "%Y-%m-%d %H:%M:%S")
+    lines = [f"Last result: {last[3]} from {last[2]}, {age_text((datetime.now() - stamp).total_seconds())}"]
+    sections.append(("Laptop to server backup", lines))
+    if last[3] == "FAILURE":
+        add(WARN, f"The laptop's own backup to this server failed ({age_text((datetime.now() - stamp).total_seconds())}).")
+
+
 def build():
-    for fn in (check_daily, check_freshness, check_gdrive, check_snapraid, check_containers, check_disks):
+    for fn in (check_daily, check_freshness, check_laptop_to_server, check_gdrive, check_snapraid, check_containers, check_disks):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
@@ -494,6 +609,14 @@ def send(subject, body):
 
 
 if __name__ == "__main__":
+    if "--notify" in sys.argv:
+        try:
+            sys.exit(handle_notify())
+        except Exception as e:  # noqa: BLE001
+            with open(os.path.join(LOG_DIR, "backup_status_email.log"), "a") as f:
+                f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} notify failed: {e}\n")
+            print("notify failed:", e, file=sys.stderr)
+            sys.exit(1)
     subject, body = build()
     if "--print" in sys.argv:
         print("Subject:", subject, "\n")

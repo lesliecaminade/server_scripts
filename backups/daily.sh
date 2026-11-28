@@ -27,6 +27,17 @@ LOG_FILE="$LOG_DIR/daily_backup.log"
 STATE_FILE="$LOG_DIR/daily_backup.containers"
 LOCK_FILE="/var/lock/daily_backup.lock"
 BACKUP_TIMEOUT="${BACKUP_TIMEOUT:-6h}"
+# After the containers start, wait SETTLE_MIN seconds, then up to SETTLE_MAX
+# more seconds until every container runs and has a final health result. Some
+# health checks run only every 5 minutes after a 5 minute start period
+# (immich_postgres), so a container can stay "starting" for about 10 minutes.
+# Stopped containers are started again during the wait (START_RETRIES times,
+# START_RETRY_GAP seconds apart). The summary email checks the containers
+# right after this and explains each one that is still not up.
+SETTLE_MIN="${SETTLE_MIN:-60}"
+SETTLE_MAX="${SETTLE_MAX:-900}"
+START_RETRIES="${START_RETRIES:-3}"
+START_RETRY_GAP="${START_RETRY_GAP:-30}"
 mkdir -p "$LOG_DIR"
 
 log() {
@@ -56,13 +67,14 @@ restart_containers() {
 
     if ! docker start "${containers_to_restart[@]}" >/dev/null 2>&1; then
         log "docker start failed for the whole group, starting each container alone"
+        local err
         for name in "${containers_to_restart[@]}"; do
             for attempt in 1 2 3; do
-                if docker start "$name" >/dev/null 2>&1; then
+                if err=$(docker start "$name" 2>&1); then
                     break
                 fi
                 if (( attempt == 3 )); then
-                    log "ERROR: could not start container $name after 3 attempts"
+                    log "ERROR: could not start container $name after 3 attempts: ${err//$'\n'/ }"
                     restart_failed=1
                 else
                     sleep 5
@@ -79,9 +91,88 @@ restart_containers() {
     fi
 }
 
+# Prints "<status> <health>" of a container, for example "running healthy",
+# "running " (no health check), "exited " or "missing".
+container_state() {
+    local out
+    if out=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$1" 2>/dev/null); then
+        echo "$out"
+    else
+        echo "missing "
+    fi
+}
+
+# Waits until every container in containers_to_restart is up, and starts again
+# any that stopped. A container is done when it runs and is healthy (or has no
+# health check). It is given up on when it is unhealthy, is gone, or still does
+# not run after START_RETRIES starts. It never aborts the run.
+wait_for_containers() {
+    (( ${#containers_to_restart[@]} > 0 )) || return 0
+    set +e
+    trap - ERR
+    local start=$SECONDS name state health err pending
+    declare -A tries=() last_try=() problem=()
+    log "Starting: wait ${SETTLE_MIN}s for the containers to settle, then until they are all up (at most ${SETTLE_MAX}s more)"
+    sleep "$SETTLE_MIN"
+    while :; do
+        pending=()
+        problem=()
+        for name in "${containers_to_restart[@]}"; do
+            read -r state health <<< "$(container_state "$name")"
+            case "$state/$health" in
+                running/|running/healthy)
+                    ;;
+                running/unhealthy)
+                    problem[$name]="running but its health check fails"
+                    ;;
+                running/starting|restarting/*)
+                    pending+=("$name")
+                    ;;
+                missing/*)
+                    problem[$name]="the container no longer exists"
+                    ;;
+                *)  # exited, created, dead: start it again
+                    if (( ${tries[$name]:-0} < START_RETRIES )); then
+                        if (( SECONDS - ${last_try[$name]:-0} >= START_RETRY_GAP )); then
+                            tries[$name]=$(( ${tries[$name]:-0} + 1 ))
+                            last_try[$name]=$SECONDS
+                            if err=$(docker start "$name" 2>&1); then
+                                log "Started $name again ($state before, try ${tries[$name]} of $START_RETRIES)"
+                            else
+                                log "Could not start $name (try ${tries[$name]} of $START_RETRIES): ${err//$'\n'/ }"
+                            fi
+                        fi
+                        pending+=("$name")
+                    else
+                        problem[$name]="$state, still not running after $START_RETRIES start attempts"
+                    fi
+                    ;;
+            esac
+        done
+        if (( ${#pending[@]} == 0 )) || (( SECONDS - start >= SETTLE_MIN + SETTLE_MAX )); then
+            break
+        fi
+        sleep 10
+    done
+    for name in "${pending[@]}"; do
+        problem[$name]="still not up after $(format_duration $((SECONDS - start))) ($(container_state "$name"))"
+    done
+    if (( ${#problem[@]} == 0 )); then
+        restart_failed=0
+        rm -f "$STATE_FILE"
+        log "Finished: all ${#containers_to_restart[@]} containers are up after $(format_duration $((SECONDS - start)))"
+    else
+        for name in "${!problem[@]}"; do
+            log "ERROR: container $name: ${problem[$name]}"
+        done
+        log "ERROR: ${#problem[@]} of ${#containers_to_restart[@]} containers are not up after $(format_duration $((SECONDS - start))). The summary email says why."
+    fi
+}
+
 on_exit() {
     local exit_code=$?
     restart_containers
+    wait_for_containers
     if (( exit_code == 0 && restart_failed != 0 )); then
         exit_code=1
     fi
