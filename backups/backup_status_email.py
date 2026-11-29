@@ -281,6 +281,54 @@ def check_gdrive():
     sections.append(("Google Drive backup", lines))
 
 
+# 2d. YouTube Music Liked Music sync (../youtube_liked_music.sh, daily 08:00
+# from leslie's crontab). Not a backup, so problems are warnings only.
+YTM_LOG_DIR = "/home/leslie/.local/log/youtube-music"
+
+
+def check_youtube_music():
+    title = "YouTube Music (Liked Music)"
+    status = load_env(os.path.join(YTM_LOG_DIR, "status"))
+    if not status:
+        sections.append((title, ["No run recorded yet."]))
+        add(WARN, "YouTube Music sync: no run recorded yet.")
+        return
+    try:
+        age = time.time() - datetime.strptime(status["last_run"], "%Y-%m-%d %H:%M:%S").timestamp()
+    except (KeyError, ValueError):
+        age = 10**9
+    g = status.get
+    result = g("result", "?")
+    lines = [
+        f"Last run: {g('last_run', '?')} ({age_text(age)}), result {result}: {g('message', '')}",
+        f"Playlist: {g('playlist_total', '?')} tracks, on disk: {g('local_files', '?')}",
+        f"This run: {g('added', 0)} added, {g('changed', 0)} changed, {g('removed', 0)} removed, "
+        f"{g('failed', 0)} failed, {g('removals_held_back', 0)} removals held back "
+        f"({g('duration_s', '?')}s, yt-dlp {g('ytdlp_version', '?')})",
+    ]
+    # Track names from the last run in sync.log.
+    try:
+        with open(os.path.join(YTM_LOG_DIR, "sync.log"), errors="replace") as f:
+            log = f.read().splitlines()
+        i = max((n for n, l in enumerate(log) if "sync started" in l), default=0)
+        pat = r" (Added|Removed \(unliked\)|Changed title|Not downloaded|Kept \(now|Re-download failed|WARNING|ERROR)"
+        names = [l[20:] for l in log[i:] if re.search(pat, l)]
+        if names:
+            lines.append("Details:")
+            lines += ["  " + l[:200] for l in names[:40]]
+            if len(names) > 40:
+                lines.append(f"  ... and {len(names) - 40} more (see {YTM_LOG_DIR}/sync.log)")
+    except OSError:
+        pass
+    sections.append((title, lines))
+    if result == "FAIL":
+        add(WARN, "YouTube Music sync failed: " + g("message", "")[:160])
+    elif result == "WARN":
+        add(WARN, "YouTube Music sync: " + g("message", "")[:160])
+    if age > 36 * H:
+        add(WARN, f"YouTube Music sync last ran {age_text(age)} (it runs daily).")
+
+
 # Root cause --------------------------------------------------------------
 # Each rule: pattern that proves the cause, plain explanation, what to do,
 # and a pattern for the evidence lines to quote.
@@ -565,7 +613,7 @@ def check_laptop_to_server():
 
 
 def build():
-    for fn in (check_daily, check_freshness, check_laptop_to_server, check_gdrive, check_snapraid, check_containers, check_disks):
+    for fn in (check_daily, check_freshness, check_laptop_to_server, check_gdrive, check_youtube_music, check_snapraid, check_containers, check_disks):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
