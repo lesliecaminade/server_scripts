@@ -103,10 +103,73 @@ Safety:
 - The script skips the run while `daily.sh` is running, and stops downloading after 100 minutes
   (the next run continues where it stopped).
 
-**Cookies (required):** Liked Music is private, so yt-dlp needs a logged-in session. Export the cookies
-for `music.youtube.com` in Netscape `cookies.txt` format and save them as
-`/home/leslie/.config/yt-dlp/youtube-cookies.txt` (owner leslie, mode 600). yt-dlp keeps the file up to date.
-When the cookies expire, the daily email says the sync failed. Export them again to fix it.
+### Cookies (required)
+
+Liked Music is private, so yt-dlp needs a logged-in YouTube session. The script reads it from
+`/home/leslie/.config/yt-dlp/youtube-cookies.txt` on the fileserver (owner leslie, mode 600), and
+yt-dlp keeps that file up to date. When the cookies expire (signing out of YouTube in the browser
+expires them too), the daily email says "YouTube Music sync failed". To fix it, export the cookies
+from the laptop again with the steps below.
+
+All the commands run **on the laptop** (`leslie-IdeaPad-Slim-5-Light-14ABR8`) in a normal terminal.
+
+**1. One-time setup.** yt-dlp needs the `secretstorage` module to decrypt Brave's cookies (from the
+GNOME keyring):
+
+```bash
+pipx install "yt-dlp[default]"     # skip if yt-dlp is already installed with pipx
+pipx inject yt-dlp secretstorage
+```
+
+**2. Export the cookies from Brave.** Use the Brave profile that is logged in to YouTube Music.
+That is `Profile 2` (`Default` has no cookies). To list the profiles, run
+`ls ~/.config/BraveSoftware/Brave-Browser/`. Brave can stay open.
+
+```bash
+umask 077
+yt-dlp --ignore-config --cookies-from-browser "brave:Profile 2" \
+  --cookies /tmp/all-cookies.txt \
+  --flat-playlist --playlist-items 1 --print title \
+  "https://music.youtube.com/playlist?list=LM"
+```
+
+This prints the title of your newest liked track, which shows the login works. It also writes
+**every** Brave cookie to `/tmp/all-cookies.txt`, so step 3 keeps only the YouTube ones.
+
+**3. Keep only the youtube.com cookies:**
+
+```bash
+{ echo "# Netscape HTTP Cookie File"
+  grep -P '^(#HttpOnly_)?\.?([a-z]+\.)?youtube\.com\t' /tmp/all-cookies.txt
+} > /tmp/youtube-cookies.txt
+rm -f /tmp/all-cookies.txt
+grep -cP '\t(SAPISID|__Secure-3PSID|LOGIN_INFO)\t' /tmp/youtube-cookies.txt   # should print 3
+```
+
+**4. Copy them to the fileserver, set owner and mode, and delete the local copy:**
+
+```bash
+scp /tmp/youtube-cookies.txt root@leslie-fileserver:/home/leslie/.config/yt-dlp/youtube-cookies.txt
+ssh root@leslie-fileserver 'chown leslie:leslie /home/leslie/.config/yt-dlp/youtube-cookies.txt &&
+  chmod 600 /home/leslie/.config/yt-dlp/youtube-cookies.txt'
+rm -f /tmp/youtube-cookies.txt
+```
+
+**5. Check that the fileserver can read the playlist** (prints the number of liked tracks):
+
+```bash
+ssh root@leslie-fileserver "su - leslie -c '~/.local/bin/yt-dlp --ignore-config \
+  --cookies ~/.config/yt-dlp/youtube-cookies.txt --js-runtimes node --force-ipv4 \
+  --flat-playlist --print id \"https://music.youtube.com/playlist?list=LM\" | wc -l'"
+```
+
+**6. Optional: sync now instead of waiting for 08:00.** The sync runs in the background on the server,
+and the result goes to `~/.local/log/youtube-music/sync.log` there:
+
+```bash
+ssh root@leslie-fileserver "su - leslie -c 'setsid nohup /home/leslie/scripts/youtube_liked_music.sh >/dev/null 2>&1 < /dev/null &'"
+ssh root@leslie-fileserver 'tail -f /home/leslie/.local/log/youtube-music/sync.log'
+```
 
 **Logs and email:** each run writes `~/.local/log/youtube-music/sync.log` and `last_run.out` (full output).
 It also writes a `status` file that `backups/backup_status_email.py` shows in the daily email under
