@@ -303,7 +303,8 @@ def check_youtube_music():
         f"Last run: {g('last_run', '?')} ({age_text(age)}), result {result}: {g('message', '')}",
         f"Playlist: {g('playlist_total', '?')} tracks, on disk: {g('local_files', '?')}",
         f"This run: {g('added', 0)} added, {g('changed', 0)} changed, {g('removed', 0)} removed, "
-        f"{g('failed', 0)} failed, {g('removals_held_back', 0)} removals held back "
+        f"{g('failed', 0)} failed, {g('removals_held_back', 0)} removals held back, "
+        f"{g('unavailable', 0)} private or deleted on YouTube (skipped) "
         f"({g('duration_s', '?')}s, yt-dlp {g('ytdlp_version', '?')})",
     ]
     # Track names from the last run in sync.log.
@@ -311,7 +312,7 @@ def check_youtube_music():
         with open(os.path.join(YTM_LOG_DIR, "sync.log"), errors="replace") as f:
             log = f.read().splitlines()
         i = max((n for n, l in enumerate(log) if "sync started" in l), default=0)
-        pat = r" (Added|Removed \(unliked\)|Changed title|Not downloaded|Kept \(now|Re-download failed|WARNING|ERROR)"
+        pat = r" (Added|Removed \(unliked\)|Changed title|Not downloaded|Kept \(now|Re-download failed|Unavailable on YouTube|WARNING|ERROR)"
         names = [l[20:] for l in log[i:] if re.search(pat, l)]
         if names:
             lines.append("Details:")

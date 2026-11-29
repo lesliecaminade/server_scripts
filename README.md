@@ -100,6 +100,8 @@ Safety:
 - If a run would delete more than 25% of the tracks, it keeps them and warns. To delete them anyway, run
   `MAX_REMOVE_PCT=100 ./youtube_liked_music.sh`.
 - Tracks that turned private or were deleted on YouTube stay on disk.
+- Liked videos that were already private, deleted or from a terminated account before they were downloaded
+  are skipped. The email lists them as information, not as a warning, because nothing can download them.
 - The script skips the run while `daily.sh` is running, and stops downloading after 100 minutes
   (the next run continues where it stopped).
 

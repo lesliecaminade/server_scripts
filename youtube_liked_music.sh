@@ -51,7 +51,7 @@ START=$SECONDS
 exec > >(tee -a "$LAST_RUN") 2>&1
 log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 
-added=0 removed=0 changed=0 failed=0 held=0 total=0 local_count=0
+added=0 removed=0 changed=0 failed=0 held=0 unavail=0 total=0 local_count=0
 result=FAIL message="the script stopped early"
 write_status() {
     {
@@ -65,10 +65,11 @@ write_status() {
         echo "removed=$removed"
         echo "removals_held_back=$held"
         echo "failed=$failed"
+        echo "unavailable=$unavail"
         echo "duration_s=$((SECONDS - START))"
         echo "ytdlp_version=$("$YTDLP" --version 2>/dev/null || echo unknown)"
     } > "$STATUS.tmp" && mv "$STATUS.tmp" "$STATUS"
-    log "Result: $result - $message (playlist $total, added $added, changed $changed, removed $removed, held back $held, failed $failed)"
+    log "Result: $result - $message (playlist $total, added $added, changed $changed, removed $removed, held back $held, failed $failed, unavailable $unavail)"
 }
 trap write_status EXIT
 fail() { result=FAIL; message="$1"; log "ERROR: $1"; exit 1; }
@@ -122,7 +123,9 @@ scan_local() {
 }
 scan_local
 local_count=${#have[@]}
-unavailable() { [[ "$1" =~ ^\[(Private|Deleted|Unavailable).*\]$ ]]; }
+# Private, deleted or terminated videos: the listing gives a "[Private video]"
+# style title, or no title at all ("NA").
+unavailable() { [[ -z "$1" || "$1" == "NA" || "$1" =~ ^\[(Private|Deleted|Unavailable).*\]$ ]]; }
 
 # 5. Removals (before downloads, so a failed download never loses a file).
 gone=()
@@ -166,7 +169,9 @@ for id in "${!have[@]}"; do echo "youtube $id"; done > "$archive"
 missing=()
 for id in "${order[@]}"; do
     [[ -n "${have[$id]:-}" ]] && continue
-    unavailable "${title_now[$id]}" && continue
+    if unavailable "${title_now[$id]}"; then
+        ((unavail++)); log "Unavailable on YouTube (skipped): $id ${title_now[$id]}"; continue
+    fi
     missing+=("$id")
 done
 log "To download: ${#missing[@]} (${#redo[@]} changed)"
@@ -202,7 +207,12 @@ for id in "${missing[@]}"; do
     if [[ -n "${have[$id]:-}" ]]; then
         [[ -n "${is_redo[$id]:-}" ]] || { ((added++)); log "Added: ${have[$id]##*/}"; }
     elif [[ -z "${is_redo[$id]:-}" ]]; then
-        ((failed++)); log "Not downloaded: $id ${title_now[$id]}"
+        # YouTube itself says the video is gone: not a failure of this script.
+        if grep -qE "ERROR: \[youtube\] $id: (Video unavailable|Private video|This video is private|This video has been removed)" "$LAST_RUN"; then
+            ((unavail++)); log "Unavailable on YouTube (skipped): $id ${title_now[$id]}"
+        else
+            ((failed++)); log "Not downloaded: $id ${title_now[$id]}"
+        fi
     fi
 done
 local_count=${#have[@]}
@@ -221,5 +231,6 @@ if (( failed > 0 || held > 0 )); then
 else
     result=OK; message="in sync"
 fi
+(( unavail > 0 )) && message="$message, $unavail liked video(s) are private or deleted on YouTube"
 log "===== Finished in $((SECONDS - START))s ====="
 exit 0
