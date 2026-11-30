@@ -9,7 +9,7 @@ server_scripts/
 ├── backups/
 │   ├── backup_to_backblaze.sh   # Off-site backup to Backblaze B2 via restic
 │   ├── backup_to_laptop.sh      # Local-network backup to laptop via SFTP/restic
-│   └── daily.sh                 # Daily run: SnapRAID, containers, backups, email
+│   └── daily.sh                 # Daily run: SnapRAID, Immich DB dump, containers, backups, email
 ├── youtube_liked_music.sh       # Daily mirror of the YouTube Music "Liked Music" playlist
 ├── .env.b2                      # Backblaze B2 credentials (gitignored)
 │   (backups/.env.mail           # Gmail settings for the daily status email (gitignored))
@@ -32,17 +32,60 @@ Backups are managed with [restic](https://restic.net/).
 
 1. Stop all running containers (their names are saved in `~/.local/log/daily_backup.containers`), then start `pihole` again.
 2. `snapraid sync`, then `snapraid scrub`. The containers must be stopped here, so the data disks do not change while SnapRAID reads them.
-3. **Start the containers again right away**, and wait until they are all running and healthy (at most about 16 minutes).
+3. **Immich database dump:** start only `immich_postgres` and dump the database to
+   `/home/leslie/backups/immich-db/` (see "Immich database dump" below).
+4. **Start the containers again right away**, and wait until they are all running and healthy (at most about 16 minutes).
    Any that stopped are started again, up to 3 times.
-4. The backups: laptop (optional), then Backblaze. They now run while the services are up.
-5. Send the summary email.
+5. The backups: laptop (optional), then Backblaze. They now run while the services are up.
+6. Send the summary email.
 
 If any step fails or the script is stopped, the containers are still started again on exit. If the server
 restarts in the middle, the next run starts them, because their names are still in `daily_backup.containers`.
 A SnapRAID failure (other than soft errors) skips the backups.
 
-Note: the backups now read the container data while the containers run. A database copied this way
-(for example Immich's PostgreSQL files) may need crash recovery when it is restored, like after a power cut.
+Note: the backups read the container data while the containers run. The live Immich database folder
+(`/home/leslie/services/immich/database`) is still backed up, but a copy made like this may need crash
+recovery, like after a power cut. That is why the clean dump below is made first.
+
+### Immich database dump
+
+Each run, after the SnapRAID scrub and while every other container is still stopped, `daily.sh`:
+
+1. starts only `immich_postgres` and waits until it accepts connections;
+2. runs `pg_dumpall --clean --if-exists` (the format Immich's restore guide uses), compressed with `gzip --rsyncable`
+   so that restic stores only the changes;
+3. checks the file (`gzip -t`, larger than 1 MB), then renames it to
+   `/home/leslie/backups/immich-db/immich-db-YYYYMMDD-HHMMSS.sql.gz` (about 490 MB);
+4. keeps the newest 2 dumps (`IMMICH_DUMP_KEEP`).
+
+Both backups (Backblaze and laptop) include `/home/leslie`, so they include the dump. If the dump fails, the
+log gets an `ERROR` line and the summary email warns about it. The containers still start and the backups still run.
+If `immich_postgres` was not running before the run, there is no dump.
+
+**Restore** (this replaces the whole Immich database):
+
+```bash
+# 1. If needed, get the dump out of restic first, for example from Backblaze:
+#    source /home/leslie/scripts/backups/.env.b2
+#    restic -r b2:Homelab2002349994:fileserver restore latest --include /home/leslie/backups/immich-db --target /tmp/restore
+cd /home/leslie/services/immich
+docker compose down
+sudo mv database database.old        # keep the old copy until the restore works
+docker compose create
+docker start immich_postgres
+sleep 10
+gunzip --stdout /home/leslie/backups/immich-db/immich-db-YYYYMMDD-HHMMSS.sql.gz \
+  | sed "s/SELECT pg_catalog.set_config('search_path', '', false);/SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);/g" \
+  | docker exec -i immich_postgres psql --dbname=postgres --username=postgres
+docker compose up -d
+```
+
+Once Immich works and shows your photos, delete `database.old`.
+
+Immich also makes its own nightly dump in `.../immich_library/upload/backups`, at 02:00 UTC (10:00 local). That is
+the minute `daily.sh` stops the containers, so it gets cut off, and Immich makes it again later in the day. To avoid
+that, change its schedule in Immich (Administration > Settings > Backup Settings), for example to 06:00 local
+(`0 22 * * *` UTC).
 
 ### 24-Hour Guard
 

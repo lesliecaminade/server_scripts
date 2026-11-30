@@ -1,5 +1,6 @@
 #!/bin/bash
-# Daily backup: stop containers, SnapRAID sync and scrub, start containers, restic backups.
+# Daily backup: stop containers, SnapRAID sync and scrub, Immich database dump,
+# start containers, restic backups.
 #
 # The containers are down only while SnapRAID runs (it needs the data disks
 # to stay still). They start again right after the scrub, before the
@@ -176,6 +177,59 @@ wait_for_containers() {
     fi
 }
 
+# Immich database dump --------------------------------------------------------
+# A clean copy of the Immich database for the backups, made while every other
+# container is still stopped (nothing writes to it). The backups copy the live
+# database folder while Immich runs, and a copy like that may need crash
+# recovery. This dump does not. It goes under /home/leslie, which both backups
+# include. Restore: see README "Immich database dump".
+IMMICH_DB_CONTAINER="${IMMICH_DB_CONTAINER:-immich_postgres}"
+IMMICH_DB_USER="${IMMICH_DB_USER:-postgres}"
+IMMICH_DUMP_DIR="${IMMICH_DUMP_DIR:-/home/leslie/backups/immich-db}"
+IMMICH_DUMP_KEEP="${IMMICH_DUMP_KEEP:-2}"
+
+# Never aborts the run: a failed dump is logged as an ERROR (the summary email
+# reports it) and the containers still start and the backups still run.
+dump_immich_db() {
+    local start=$SECONDS name was_running=0 out tmp i
+    for name in "${containers_to_restart[@]}"; do
+        [[ "$name" == "$IMMICH_DB_CONTAINER" ]] && was_running=1
+    done
+    if (( was_running == 0 )); then
+        log "Skipping the Immich database dump: $IMMICH_DB_CONTAINER was not running before the backup"
+        return 0
+    fi
+    set +e
+    trap - ERR
+    log "Starting: Immich database dump"
+    mkdir -p "$IMMICH_DUMP_DIR"
+    chmod 700 "$IMMICH_DUMP_DIR"
+    if ! out=$(docker start "$IMMICH_DB_CONTAINER" 2>&1); then
+        log "ERROR: Immich database dump: could not start $IMMICH_DB_CONTAINER: ${out//$'\n'/ }"
+        set -e; trap 'on_error $LINENO' ERR; return 0
+    fi
+    for i in $(seq 1 60); do
+        docker exec "$IMMICH_DB_CONTAINER" pg_isready -U "$IMMICH_DB_USER" -q >/dev/null 2>&1 && break
+        sleep 2
+    done
+    out="$IMMICH_DUMP_DIR/immich-db-$(date +%Y%m%d-%H%M%S).sql.gz"
+    tmp="$out.tmp"
+    if docker exec "$IMMICH_DB_CONTAINER" pg_dumpall --clean --if-exists --username="$IMMICH_DB_USER" \
+            2> "$IMMICH_DUMP_DIR/last_dump.err" | gzip --rsyncable > "$tmp" \
+        && gzip -t "$tmp" && (( $(stat -c %s "$tmp") > 1048576 )); then
+        mv "$tmp" "$out"
+        rm -f "$IMMICH_DUMP_DIR/last_dump.err"
+        # Keep the newest IMMICH_DUMP_KEEP dumps.
+        ls -1t "$IMMICH_DUMP_DIR"/immich-db-*.sql.gz 2>/dev/null | tail -n +$((IMMICH_DUMP_KEEP + 1)) | xargs -r rm -f --
+        log "Finished: Immich database dump in $(format_duration $((SECONDS - start))): $out ($(du -h "$out" | cut -f1))"
+    else
+        log "ERROR: Immich database dump failed after $(format_duration $((SECONDS - start))): $(head -c 300 "$IMMICH_DUMP_DIR/last_dump.err" 2>/dev/null | tr '\n' ' ')"
+        rm -f "$tmp"
+    fi
+    set -e
+    trap 'on_error $LINENO' ERR
+}
+
 on_exit() {
     local exit_code=$?
     restart_containers
@@ -323,6 +377,9 @@ fi
 run_step "start pihole" docker start pihole
 run_snapraid sync
 run_snapraid scrub
+
+# Clean copy of the Immich database while the other containers are still stopped.
+dump_immich_db
 
 # SnapRAID is done: start the containers now, before the backups, so the
 # downtime is only the sync and scrub. Both functions run once only, so
