@@ -241,7 +241,7 @@ on_exit() {
     # the result of the run or hold it up for long.
     sleep 2  # let the output copy above finish writing
     log "Sending summary email ($TRIGGER run)"
-    timeout 180 python3 "$BACKUP_DIR/backup_status_email.py" --after-run --trigger "$TRIGGER" >> "$LOG_FILE" 2>&1 \
+    timeout 600 python3 "$BACKUP_DIR/backup_status_email.py" --after-run --trigger "$TRIGGER" >> "$LOG_FILE" 2>&1 \
         || log "Could not send the summary email."
     exit "$exit_code"
 }

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import smtplib
 import socket
 import subprocess
@@ -216,7 +217,7 @@ def check_freshness():
     # Check the cloud repository directly (read only).
     env = os.environ.copy()
     env.update(load_env(os.path.join(BASE, ".env.b2")))
-    rc, out = run(["restic", "-r", B2_REPO, "snapshots", "--latest", "1", "--json"], timeout=180, env=env)
+    rc, out = run(["restic", "-r", B2_REPO, "snapshots", "--latest", "1", "--json"], timeout=50, env=env)
     if rc == 0:
         try:
             snaps = json.loads(out)
@@ -425,7 +426,7 @@ def check_snapraid():
         lines.append("Status skipped: SnapRAID is in use by daily.sh")
         sections.append(("SnapRAID", lines))
         return
-    rc, out = run(["snapraid", "status"], timeout=600)
+    rc, out = run(["snapraid", "status"], timeout=50)
     m = re.search(r"oldest block was scrubbed (\d+) days ago", out)
     if m:
         lines.append(f"Oldest scrubbed block: {m.group(1)} days ago")
@@ -613,12 +614,35 @@ def check_laptop_to_server():
         add(WARN, f"The laptop's own backup to this server failed ({age_text((datetime.now() - stamp).total_seconds())}).")
 
 
+# Each check gets CHECK_LIMIT seconds. A slow check (busy disks, slow network)
+# is skipped and reported, so the email is still sent. Before this, one slow
+# check could use up daily.sh's whole time limit and no email was sent.
+CHECK_LIMIT = 60
+
+
+class CheckTimeout(Exception):
+    pass
+
+
+def _on_alarm(signum, frame):
+    raise CheckTimeout()
+
+
 def build():
+    signal.signal(signal.SIGALRM, _on_alarm)
     for fn in (check_daily, check_freshness, check_laptop_to_server, check_gdrive, check_youtube_music, check_snapraid, check_containers, check_disks):
+        started = time.time()
+        signal.alarm(CHECK_LIMIT)
         try:
             fn()
+        except CheckTimeout:
+            add(WARN, f"The check {fn.__name__} took longer than {CHECK_LIMIT}s and was skipped (server busy?).")
         except Exception as e:  # noqa: BLE001
             add(WARN, f"The check {fn.__name__} crashed: {e}")
+        finally:
+            signal.alarm(0)
+        # stderr goes to daily_backup.log, to see which check is slow.
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} report check {fn.__name__}: {time.time() - started:.1f}s", file=sys.stderr)
     worst = max([lvl for lvl, _ in findings], default=OK)
     host = socket.gethostname()
     status = "RUNNING" if IN_PROGRESS and worst == OK else LABEL[worst]

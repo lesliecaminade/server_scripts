@@ -37,7 +37,9 @@ Backups are managed with [restic](https://restic.net/).
 4. **Start the containers again right away**, and wait until they are all running and healthy (at most about 16 minutes).
    Any that stopped are started again, up to 3 times.
 5. The backups: laptop (optional), then Backblaze. They now run while the services are up.
-6. Send the summary email.
+6. Send the summary email. Each check in it has 60 seconds; a slower check is skipped and named in the
+   email, so a busy server cannot stop the email. The time of each check is written to `daily_backup.log`
+   (`report check ...` lines). The whole email step has 10 minutes.
 
 If any step fails or the script is stopped, the containers are still started again on exit. If the server
 restarts in the middle, the next run starts them, because their names are still in `daily_backup.containers`.
