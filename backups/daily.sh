@@ -242,7 +242,7 @@ on_exit() {
     sleep 2  # let the output copy above finish writing
     log "Sending summary email ($TRIGGER run)"
     timeout 600 python3 "$BACKUP_DIR/backup_status_email.py" --after-run --trigger "$TRIGGER" >> "$LOG_FILE" 2>&1 \
-        || log "Could not send the summary email."
+        || log "Could not send the summary email now. If the internet is down it is queued and sent within an hour after it is back (see backup_status_email.log)."
     exit "$exit_code"
 }
 

@@ -41,6 +41,28 @@ Backups are managed with [restic](https://restic.net/).
    email, so a busy server cannot stop the email. The time of each check is written to `daily_backup.log`
    (`report check ...` lines). The whole email step has 10 minutes.
 
+### When the email cannot be sent
+
+If the server cannot send an email (internet down, Gmail unreachable, Gmail login refused), the email is
+not lost. It is saved in `~/.local/log/email_queue/`, and root's crontab tries to send it again every hour,
+with no limit on the number of attempts:
+
+```
+0 * * * * /usr/bin/python3 /home/leslie/scripts/backups/backup_status_email.py --retry-pending >> /home/leslie/.local/log/backup_status_email.log 2>&1
+```
+
+When it finally goes out, the subject starts with `[Delayed]`, and a note at the top of the email says
+when it was written, how many attempts it took, and why it was late. The reasons are:
+
+- "Internet down": the server could not reach any of 1.1.1.1, 8.8.8.8 or 9.9.9.9.
+- "DNS not working".
+- "Gmail could not be reached" (the internet itself works).
+- "Gmail refused the login".
+
+Older queued emails are sent before a new one. Laptop failure alerts that come in through `--notify` are
+queued the same way. Each attempt is logged in `~/.local/log/backup_status_email.log`.
+To see what is waiting: `ls ~/.local/log/email_queue/`.
+
 If any step fails or the script is stopped, the containers are still started again on exit. If the server
 restarts in the middle, the next run starts them, because their names are still in `daily_backup.containers`.
 A SnapRAID failure (other than soft errors) skips the backups.

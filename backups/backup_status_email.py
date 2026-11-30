@@ -10,6 +10,9 @@ Usage:
     backup_status_email.py --after-run [--trigger scheduled|manual]
                                       called by daily.sh when it ends: report the
                                       run that just finished (not "still running")
+    backup_status_email.py --retry-pending
+                                      send emails that could not be sent before
+                                      (root's crontab runs this every hour)
 
 Settings come from .env.mail in the same folder (mode 600):
     MAIL_USER=<gmail address that sends the mail>
@@ -590,7 +593,8 @@ def handle_notify():
     with open(NOTIFY_LOG, "a") as f:
         f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {host} {result} {subject}\n")
     if result == "FAILURE":
-        return send(subject, (body or "(no details)") + "\n")
+        rc = send_or_queue(subject, (body or "(no details)") + "\n")
+        return 0 if rc == 1 else rc  # queued counts as handled for the laptop
     return 0
 
 
@@ -666,6 +670,9 @@ def build():
     return subject, "\n".join(body) + "\n"
 
 
+SMTP_HOST = "smtp.gmail.com"
+
+
 def send(subject, body):
     cfg = load_env(os.path.join(BASE, ".env.mail"))
     user, pw, to = cfg.get("MAIL_USER"), cfg.get("MAIL_APP_PASSWORD"), cfg.get("MAIL_TO", "lesliecaminade@gmail.com")
@@ -675,13 +682,135 @@ def send(subject, body):
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = user, to, subject
     msg.set_content(body)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60) as s:
+    with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=60) as s:
         s.login(user, pw.replace(" ", ""))
         s.send_message(msg)
     return 0
 
 
+# Email queue -----------------------------------------------------------------
+# An email that cannot be sent (internet down, Gmail unreachable) is saved in
+# QUEUE_DIR. "--retry-pending" (root's crontab, every hour) sends it, with no
+# limit on the number of attempts. A late email gets "[Delayed]" in its subject
+# and a note at the top that says when it was written and why it is late.
+QUEUE_DIR = os.path.join(LOG_DIR, "email_queue")
+SEND_LOG = os.path.join(LOG_DIR, "backup_status_email.log")
+
+
+def send_log(text):
+    with open(SEND_LOG, "a") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {text}\n")
+
+
+def internet_up():
+    """True if the server reaches the internet at all (not only Gmail)."""
+    for host, port in (("1.1.1.1", 443), ("8.8.8.8", 53), ("9.9.9.9", 443)):
+        try:
+            socket.create_connection((host, port), timeout=5).close()
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def failure_reason(e):
+    """A plain reason for a failed send."""
+    if isinstance(e, smtplib.SMTPAuthenticationError):
+        return "Gmail refused the login (check MAIL_APP_PASSWORD in .env.mail)"
+    if isinstance(e, smtplib.SMTPException):
+        return "Gmail did not accept the email"
+    if not internet_up():
+        return "Internet down: the server had no internet connection"
+    if isinstance(e, socket.gaierror):
+        return "DNS not working: the server could not look up smtp.gmail.com (the internet itself works)"
+    return "Gmail could not be reached (the internet itself works)"
+
+
+def queue_email(subject, body, error):
+    os.makedirs(QUEUE_DIR, mode=0o700, exist_ok=True)
+    now = datetime.now()
+    item = {"subject": subject, "body": body, "written": f"{now:%Y-%m-%d %H:%M:%S}",
+            "attempts": 1, "first_reason": failure_reason(error), "last_error": f"{type(error).__name__}: {error}"}
+    item["last_reason"] = item["first_reason"]
+    path = os.path.join(QUEUE_DIR, f"{now:%Y%m%d-%H%M%S}-{os.getpid()}.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(item, f)
+    os.replace(path + ".tmp", path)
+    send_log(f"queued '{subject}': {item['first_reason']} ({item['last_error']})")
+    print(f"Could not send '{subject}': {item['first_reason']}. Queued in {QUEUE_DIR}, retried every hour.", file=sys.stderr)
+
+
+def flush_queue():
+    """Send the queued emails, oldest first. Stops at the first failure (the
+    internet is most likely still down). Returns how many are still queued."""
+    import fcntl
+    try:
+        names = sorted(n for n in os.listdir(QUEUE_DIR) if n.endswith(".json"))
+    except OSError:
+        return 0
+    if not names:
+        return 0
+    lock = open(os.path.join(QUEUE_DIR, ".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return len(names)  # another run is sending them right now
+    left = len(names)
+    for name in names:
+        path = os.path.join(QUEUE_DIR, name)
+        try:
+            with open(path) as f:
+                item = json.load(f)
+        except (OSError, ValueError):
+            continue
+        late = age_text(time.time() - datetime.strptime(item["written"], "%Y-%m-%d %H:%M:%S").timestamp())
+        note = [
+            "NOTE: THIS EMAIL IS LATE.",
+            f"It was written at {item['written']} ({late}) but could not be sent until now.",
+            f"Reason: {item['first_reason']}.",
+        ]
+        if item.get("last_reason") and item["last_reason"] != item["first_reason"]:
+            note.append(f"Reason at the last failed attempt: {item['last_reason']}.")
+        note += [f"Sent at attempt {item['attempts'] + 1} (one attempt every hour). Last error: {item['last_error']}",
+                 "The report below is from the time it was written.", "", ""]
+        try:
+            rc = send("[Delayed] " + item["subject"], "\n".join(note) + item["body"])
+        except Exception as e:  # noqa: BLE001
+            item["attempts"] += 1
+            item["last_reason"] = failure_reason(e)
+            item["last_error"] = f"{type(e).__name__}: {e}"
+            with open(path + ".tmp", "w") as f:
+                json.dump(item, f)
+            os.replace(path + ".tmp", path)
+            send_log(f"retry {item['attempts']} of '{item['subject']}' failed: {item['last_reason']} ({item['last_error']})")
+            break
+        if rc != 0:
+            break
+        os.remove(path)
+        left -= 1
+        send_log(f"sent delayed '{item['subject']}' after {item['attempts']} failed attempt(s)")
+    return left
+
+
+def send_or_queue(subject, body):
+    """Send now (older queued emails go first), or queue it for the hourly retry.
+    Returns 0 if sent, 1 if queued, 2 if .env.mail is incomplete."""
+    flush_queue()
+    try:
+        return send(subject, body)
+    except Exception as e:  # noqa: BLE001
+        queue_email(subject, body, e)
+        return 1
+
+
 if __name__ == "__main__":
+    if "--retry-pending" in sys.argv:
+        try:
+            left = flush_queue()
+        except Exception as e:  # noqa: BLE001
+            send_log(f"retry-pending failed: {e}")
+            sys.exit(1)
+        sys.exit(1 if left else 0)
     if "--notify" in sys.argv:
         try:
             sys.exit(handle_notify())
@@ -696,7 +825,7 @@ if __name__ == "__main__":
         print(body)
         sys.exit(0)
     try:
-        sys.exit(send(subject, body))
+        sys.exit(send_or_queue(subject, body))
     except Exception as e:  # noqa: BLE001
         with open(os.path.join(LOG_DIR, "backup_status_email.log"), "a") as f:
             f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} send failed: {e}\n")
