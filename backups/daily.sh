@@ -1,5 +1,9 @@
 #!/bin/bash
-# Daily backup: stop containers, SnapRAID sync and scrub, restic backups, start containers.
+# Daily backup: stop containers, SnapRAID sync and scrub, start containers, restic backups.
+#
+# The containers are down only while SnapRAID runs (it needs the data disks
+# to stay still). They start again right after the scrub, before the
+# backups, so the backups run while the services are up.
 #
 # Safety: the containers that this script stops always start again, even if a
 # step fails, the script gets SIGTERM/SIGINT/SIGHUP, or the server restarts in
@@ -51,6 +55,7 @@ format_duration() {
 
 containers_to_restart=()
 restart_done=0
+wait_done=0
 restart_failed=0
 
 # Starts every container in containers_to_restart. It never aborts on an
@@ -107,6 +112,8 @@ container_state() {
 # health check). It is given up on when it is unhealthy, is gone, or still does
 # not run after START_RETRIES starts. It never aborts the run.
 wait_for_containers() {
+    (( wait_done == 0 )) || return 0
+    wait_done=1
     (( ${#containers_to_restart[@]} > 0 )) || return 0
     set +e
     trap - ERR
@@ -317,9 +324,17 @@ run_step "start pihole" docker start pihole
 run_snapraid sync
 run_snapraid scrub
 
+# SnapRAID is done: start the containers now, before the backups, so the
+# downtime is only the sync and scrub. Both functions run once only, so
+# on_exit does not repeat them. They turn off "set -e" and the ERR trap,
+# so turn them back on for the backups.
+restart_containers
+wait_for_containers
+set -e
+trap 'on_error $LINENO' ERR
+log "Container restart done $(format_duration $((SECONDS - SCRIPT_START))) into the run, starting the backups"
+
 run_backup "Laptop backup" "$BACKUP_DIR/backup_to_laptop.sh"
 run_backup "Backblaze backup" "$BACKUP_DIR/backup_to_backblaze.sh"
-
-restart_containers
 
 log "===== Daily backup script finished in $(format_duration $((SECONDS - SCRIPT_START))) ====="

@@ -9,7 +9,7 @@ server_scripts/
 ├── backups/
 │   ├── backup_to_backblaze.sh   # Off-site backup to Backblaze B2 via restic
 │   ├── backup_to_laptop.sh      # Local-network backup to laptop via SFTP/restic
-│   └── daily.sh                 # Wrapper that runs the backup scripts
+│   └── daily.sh                 # Daily run: SnapRAID, containers, backups, email
 ├── youtube_liked_music.sh       # Daily mirror of the YouTube Music "Liked Music" playlist
 ├── .env.b2                      # Backblaze B2 credentials (gitignored)
 │   (backups/.env.mail           # Gmail settings for the daily status email (gitignored))
@@ -24,7 +24,25 @@ Backups are managed with [restic](https://restic.net/).
 
 - `backups/backup_to_backblaze.sh` — backs up selected directories to a Backblaze B2 bucket, then runs `forget --prune` and `check`.
 - `backups/backup_to_laptop.sh` — backs up selected directories to a restic repository on a laptop over SFTP, then runs `forget --prune`.
-- `backups/daily.sh` — convenience wrapper that can invoke the backup scripts.
+- `backups/daily.sh` — the daily run at 10:00 from root's crontab (see "Daily run order" below).
+
+### Daily run order
+
+`daily.sh` keeps the container downtime as short as it can:
+
+1. Stop all running containers (their names are saved in `~/.local/log/daily_backup.containers`), then start `pihole` again.
+2. `snapraid sync`, then `snapraid scrub`. The containers must be stopped here, so the data disks do not change while SnapRAID reads them.
+3. **Start the containers again right away**, and wait until they are all running and healthy (at most about 16 minutes).
+   Any that stopped are started again, up to 3 times.
+4. The backups: laptop (optional), then Backblaze. They now run while the services are up.
+5. Send the summary email.
+
+If any step fails or the script is stopped, the containers are still started again on exit. If the server
+restarts in the middle, the next run starts them, because their names are still in `daily_backup.containers`.
+A SnapRAID failure (other than soft errors) skips the backups.
+
+Note: the backups now read the container data while the containers run. A database copied this way
+(for example Immich's PostgreSQL files) may need crash recovery when it is restored, like after a power cut.
 
 ### 24-Hour Guard
 
