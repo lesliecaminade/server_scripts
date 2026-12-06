@@ -117,6 +117,20 @@ Both `backup_to_backblaze.sh` and `backups/backup_to_laptop.sh` now track their 
 
 This prevents overlapping or redundant backups when the scripts are triggered multiple times per day (e.g., by cron, systemd timers, or manual runs).
 
+### Restic locks
+
+restic locks a repository while it works on it. A lock left behind by a run that ended badly would stop
+the next step. Both backup scripts handle this:
+
+1. Before the backup, they remove locks older than 24 hours (`restic unlock --remove-all`).
+2. Right before the clean-up (`forget --prune`), they run `restic unlock`. This removes only stale locks:
+   locks whose process has ended on this host, or that were not refreshed for 30+ minutes. Locks of restic runs
+   that are still alive stay. A failure here is logged as a warning and does not stop the run.
+3. `forget --prune` and `check` use `--retry-lock 10m`: if the repository is locked, they wait up to
+   10 minutes for the lock instead of failing at once.
+
+To remove stale locks by hand: `source backups/.env.b2 && restic -r b2:Homelab2002349994:fileserver unlock`.
+
 ### Logging
 
 Every script prints timestamped progress to the terminal and appends the same lines to its log in `~/.local/log/` (`daily_backup.log`, `backup_to_backblaze.log`, `backup_to_laptop.log`). Each run reports the repository, the paths being backed up, any restic locks it finds, when each step starts and finishes with its duration, and the step and exit code if something fails. restic's own output is printed to the terminal at its default verbosity but is not written to the log files.

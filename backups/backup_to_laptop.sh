@@ -148,6 +148,22 @@ unlock_stale_locks() {
     log "Found $lock_count restic lock(s), none older than $((max_age_seconds / 3600))h"
 }
 
+# Removes the locks of restic processes that have ended, right before the
+# clean-up. Plain "restic unlock" (without --remove-all) only removes locks that
+# restic judges stale: the owning process is gone on this host, or the lock was
+# not refreshed for 30+ minutes. Locks of restic runs that are still alive stay.
+# On 2026-11-30 the backup ended but left its lock behind, and forget --prune
+# failed with exit code 11 (cannot lock) 15 seconds later. Never fails the run.
+remove_stale_locks() {
+    local out
+    if out=$(restic -r "$1" unlock 2>&1); then
+        log "restic unlock: ${out:-no stale locks}"
+    else
+        log "WARNING: restic unlock failed (continuing, forget waits for the lock): ${out//$'\n'/ }"
+    fi
+    return 0
+}
+
 SCRIPT_START=$SECONDS
 check_last_run
 check_laptop_online
@@ -165,7 +181,11 @@ run_restic_backup -r "$REPO" backup \
     --exclude-caches \
     -e "*/.cache/*"
 
-run_step "restic forget --prune" restic -r "$REPO" forget \
+run_step "remove stale restic locks" remove_stale_locks "$REPO"
+
+# --retry-lock: if the repository is locked, wait up to 10 minutes for the
+# lock instead of failing at once.
+run_step "restic forget --prune" restic -r "$REPO" forget --retry-lock 10m \
     --keep-last 10 \
     --keep-daily 10 \
     --keep-weekly 10 \
