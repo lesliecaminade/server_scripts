@@ -10,6 +10,9 @@ server_scripts/
 │   ├── backup_to_backblaze.sh   # Off-site backup to Backblaze B2 via restic
 │   ├── backup_to_laptop.sh      # Local-network backup to laptop via SFTP/restic
 │   └── daily.sh                 # Daily run: SnapRAID, Immich DB dump, containers, backups, email
+├── storage/
+│   ├── usb-remount.sh           # Mounts a USB drive again after it drops off and reconnects
+│   └── usb-remount@.service     # systemd unit that runs it when the drive appears
 ├── youtube_liked_music.sh       # Daily mirror of the YouTube Music "Liked Music" playlist
 ├── .env.b2                      # Backblaze B2 credentials (gitignored)
 │   (backups/.env.mail           # Gmail settings for the daily status email (gitignored))
@@ -169,6 +172,54 @@ Or run the daily wrapper:
 ```bash
 ./backups/daily.sh
 ```
+
+## USB drive auto-remount
+
+`/mnt/ssd-black` (a 500 GB HDD in an Initio USB 2.0 adapter) sometimes drops off the USB bus while the
+server runs. The kernel log then shows `usb 2-1.1-port4: disabled by hub (EMI?)`, `USB disconnect` and
+EXT4 I/O errors. The drive comes back a second later under a new name (for example `sde` becomes `sdf`),
+but nothing mounted it again: `/mnt/ssd-black` stayed on the dead device, and its files were missing
+from `/mnt/hdd-stripe`. It mounts fine at boot; the drops happen later.
+
+`storage/usb-remount.sh` fixes this on its own. Each time the drive appears (at boot and after every
+reconnect), systemd starts `usb-remount@mnt-ssd\x2dblack.service`, which runs
+`usb-remount.sh /mnt/ssd-black`:
+
+1. If `/mnt/ssd-black` is mounted once, from the drive, and can be written to, it does nothing.
+2. Otherwise it lazily unmounts whatever is there (`umount -l`, also for several mounts stacked on top
+   of each other).
+3. It runs `e2fsck -p` on the drive, because the journal is usually aborted when it drops. If the
+   device is still held by its earlier mount, the check is skipped, because checking a file system
+   that is still live would damage it. If `e2fsck -p` cannot fix the problems on its own (exit code 4 or
+   higher), the drive is **not** mounted and an email says how to fix it by hand.
+4. It mounts it again from `/etc/fstab` and checks that it can be written to.
+5. It sends an email ("USB drive dropped off and was mounted again", or the failure), through
+   `backups/backup_status_email.py`. Without internet, the email is queued like the others.
+
+mergerfs finds its branches by path, so `/mnt/hdd-stripe` and the containers see the drive again
+at once. Nothing has to be restarted (tested on 2026-12-06). Files that were open at the moment of
+the drop stay broken until the program that opened them reopens them (for example restart
+`qbittorrent-nox`).
+
+Log: `~/.local/log/usb-remount.log`. Status: `systemctl status 'usb-remount@mnt-ssd\x2dblack.service'`.
+To run it by hand: `systemctl start 'usb-remount@mnt-ssd\x2dblack.service'`.
+
+**Installed with** (as root; the unit file stays in this repository, `/etc/systemd/system` only has links):
+
+```bash
+systemctl link /home/leslie/scripts/storage/usb-remount@.service
+DEVUNIT=$(systemd-escape -p --suffix=device /dev/disk/by-uuid/e0b667ce-8f23-4486-805e-a9dddff9aec4)
+mkdir -p "/etc/systemd/system/$DEVUNIT.wants"
+ln -sfn /etc/systemd/system/usb-remount@.service \
+  "/etc/systemd/system/$DEVUNIT.wants/usb-remount@$(systemd-escape -p /mnt/ssd-black).service"
+systemctl daemon-reload
+```
+
+(`systemctl add-wants` does not work here: it refuses device units.) To cover another drive, repeat the
+last three lines with its UUID and mount point. The mount point needs a `UUID=` line in `/etc/fstab`.
+
+The real fix is the hardware: the adapter sits behind two Realtek hubs chained on the USB 2.0 bus. Plug
+it into a port on the server or into a hub with its own power supply, or try another cable or adapter.
 
 ## YouTube Music: Liked Music
 

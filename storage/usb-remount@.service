@@ -1,0 +1,11 @@
+# Mounts a USB drive again after it reconnects. See storage/usb-remount.sh.
+# The instance is the escaped mount point, e.g. usb-remount@mnt-ssd\x2dblack.service.
+# It is started by the drive's device unit (see README: "USB drive auto-remount").
+[Unit]
+Description=Mount %f again after its USB drive reconnects
+After=%i.mount
+
+[Service]
+Type=oneshot
+ExecStart=/home/leslie/scripts/storage/usb-remount.sh %f
+TimeoutStartSec=2h
