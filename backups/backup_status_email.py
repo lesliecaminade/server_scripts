@@ -334,6 +334,33 @@ def check_youtube_music():
         add(WARN, f"YouTube Music sync last ran {age_text(age)} (it runs daily).")
 
 
+# 2e. YouTube Music top playlists (../youtube_top_playlists.sh, nightly 01:00
+# from leslie's crontab). Not a backup, so problems are warnings only.
+def check_youtube_top_playlists():
+    title = "YouTube Music (Top Playlists)"
+    status = load_env(os.path.join(YTM_LOG_DIR, "top_playlists.status"))
+    if not status:
+        sections.append((title, ["No run recorded yet."]))
+        add(WARN, "YouTube top playlists sync: no run recorded yet.")
+        return
+    try:
+        age = time.time() - datetime.strptime(status["last_run"], "%Y-%m-%d %H:%M:%S").timestamp()
+    except (KeyError, ValueError):
+        age = 10**9
+    g = status.get
+    result = g("result", "?")
+    lines = [
+        f"Last run: {g('last_run', '?')} ({age_text(age)}), result {result}: {g('message', '')}",
+        f"Collection: {g('collection_mb', '?')} of {g('cap_mb', '?')} MB, {g('full_folders', '?')} folders full, "
+        f"{g('added', 0)} tracks added ({g('duration_s', '?')}s, yt-dlp {g('ytdlp_version', '?')})",
+    ]
+    sections.append((title, lines))
+    if result in ("FAIL", "WARN"):
+        add(WARN, "YouTube top playlists sync: " + g("message", "")[:160])
+    if age > 36 * H:
+        add(WARN, f"YouTube top playlists sync last ran {age_text(age)} (it runs nightly).")
+
+
 # Root cause --------------------------------------------------------------
 # Each rule: pattern that proves the cause, plain explanation, what to do,
 # and a pattern for the evidence lines to quote.
@@ -634,7 +661,7 @@ def _on_alarm(signum, frame):
 
 def build():
     signal.signal(signal.SIGALRM, _on_alarm)
-    for fn in (check_daily, check_freshness, check_laptop_to_server, check_gdrive, check_youtube_music, check_snapraid, check_containers, check_disks):
+    for fn in (check_daily, check_freshness, check_laptop_to_server, check_gdrive, check_youtube_music, check_youtube_top_playlists, check_snapraid, check_containers, check_disks):
         started = time.time()
         signal.alarm(CHECK_LIMIT)
         try:
