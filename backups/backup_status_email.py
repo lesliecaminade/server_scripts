@@ -334,7 +334,7 @@ def check_youtube_music():
         add(WARN, f"YouTube Music sync last ran {age_text(age)} (it runs daily).")
 
 
-# 2e. YouTube Music top playlists (../youtube_top_playlists.sh, nightly 01:00
+# 2e. YouTube Music top playlists (../youtube_top_playlists.sh, always running as a systemd service
 # from leslie's crontab). Not a backup, so problems are warnings only.
 def check_youtube_top_playlists():
     title = "YouTube Music (Top Playlists)"
@@ -358,7 +358,7 @@ def check_youtube_top_playlists():
     if result in ("FAIL", "WARN"):
         add(WARN, "YouTube top playlists sync: " + g("message", "")[:160])
     if age > 36 * H:
-        add(WARN, f"YouTube top playlists sync last ran {age_text(age)} (it runs nightly).")
+        add(WARN, f"YouTube top playlists sync last ran {age_text(age)} (it runs daily).")
 
 
 # Root cause --------------------------------------------------------------

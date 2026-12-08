@@ -14,7 +14,8 @@ server_scripts/
 │   ├── usb-remount.sh           # Mounts a USB drive again after it drops off and reconnects
 │   └── usb-remount@.service     # systemd unit that runs it when the drive appears
 ├── youtube_liked_music.sh       # Daily mirror of the YouTube Music "Liked Music" playlist
-├── youtube_top_playlists.sh     # Nightly top YouTube Music playlists by genre and time of day (additions only)
+├── youtube_top_playlists.sh     # Top YouTube Music playlists by genre and time of day (additions only)
+├── youtube-top-playlists.service # systemd unit that keeps it always running
 ├── .env.b2                      # Backblaze B2 credentials (gitignored)
 │   (backups/.env.mail           # Gmail settings for the daily status email (gitignored))
 └── README.md                    # This file
@@ -341,12 +342,25 @@ Settings can be changed with environment variables: `PLAYLIST_URL`, `DEST`, `COO
 `youtube_top_playlists.sh` builds a car-friendly collection in
 `/mnt/hdd-stripe/hdd-black/Music/Standard/Youtube Music`, sized to fit a 16 GB SD card.
 
-It runs nightly at 01:00 from **leslie's** crontab, and stops after 6 hours, so it is done before the
-08:00 Liked Music sync and `daily.sh` at 10:00:
+It is **always running**: the systemd service `youtube-top-playlists.service` (runs as leslie) starts it at
+boot, once the network and `/mnt/hdd-stripe` are up, and restarts it 10 minutes after every exit, also after a
+crash or a kill. The script then decides whether there is work to do. It leaves at once, with no log line,
+when:
 
+- it is the daily pause from 07:55 to 12:30 (keeps it clear of the 08:00 Liked Music sync and `daily.sh`,
+  10:00 to about 12:00). A run that is still going at 07:55 stops, and the next one continues where it stopped.
+- `daily.sh` is running (a run also stops if `daily.sh` starts).
+- the network is down (it cannot resolve `music.youtube.com`). A run also stops when the network drops.
+- a run went through every folder less than 6 hours ago (`COOLDOWN_S`), so YouTube is not searched every 10 minutes.
+
+```bash
+systemctl status youtube-top-playlists.service      # is it running?
+systemctl restart youtube-top-playlists.service     # start a run now instead of waiting up to 10 minutes
+systemctl disable --now youtube-top-playlists.service   # stop it for good
 ```
-0 1 * * * /home/leslie/scripts/youtube_top_playlists.sh >/dev/null 2>&1
-```
+
+Installed with `systemctl link /home/leslie/scripts/youtube-top-playlists.service` and
+`systemctl enable --now youtube-top-playlists.service`.
 
 Layout (the numbers keep the slots in time order on car stereos):
 
@@ -369,7 +383,8 @@ What each run does:
   `Jazz|4 Late Night|late night jazz; jazz ballads`). For each phrase it keeps the top 2 official YouTube Music
   playlists (IDs that start with `RDCLAK5uy_`). It skips regional playlists by title (`EXCLUDE_TITLE_RE`:
   Hindi, Korean, Latin, OPM and so on). Remove a word from that list to allow those playlists.
-- **Additions only:** downloads new tracks, at most 40 per folder per run (`MAX_PER_FOLDER`). It never deletes or
+- **Additions only:** downloads new tracks until each folder reaches its size share (`MAX_PER_FOLDER`
+  can limit the tracks per folder per run). It never deletes or
   overwrites a file. `~/.local/share/youtube-top-playlists/archive.txt` lists every track already downloaded, so
   a track is downloaded once only. Each song is in one folder, and a song you delete by hand does not come back.
 - Skips tracks shorter than 1 minute or longer than 10 minutes, and live streams.
@@ -380,22 +395,20 @@ full, delete some songs or raise the cap.
 
 Safety:
 
-- Only one copy runs at a time (flock). It skips the run while `daily.sh` is running.
+- Only one copy runs at a time (flock).
+- It skips the run if `/mnt/hdd-stripe` is not mounted, so it never writes to the system disk.
+- Before each playlist it measures the folder again, so long tracks do not overfill it.
 - Downloads go to `~/.local/share/youtube-top-playlists/tmp` first, so partial files never appear in the music folders.
 
-**First full fill** (about 2,500 tracks, roughly 14 hours; it continues on later nights if it stops at the time limit):
-
-```bash
-ssh root@leslie-fileserver "su - leslie -c 'MAX_PER_FOLDER=1000 RUN_TIMEOUT_S=66000 setsid nohup /home/leslie/scripts/youtube_top_playlists.sh >/dev/null 2>&1 < /dev/null &'"
-ssh root@leslie-fileserver 'tail -f /home/leslie/.local/log/youtube-music/top_playlists.log'
-```
+**Follow the progress:** `tail -f /home/leslie/.local/log/youtube-music/top_playlists.log`
 
 **Logs and email:** each run writes `~/.local/log/youtube-music/top_playlists.log` and a `top_playlists.status`
 file that `backups/backup_status_email.py` shows in the daily email under "YouTube Music (Top Playlists)".
 Problems there are warnings, not backup failures.
 
-Settings can be changed with environment variables: `DEST`, `TOTAL_CAP_BYTES`, `MAX_PER_FOLDER`, `RUN_TIMEOUT_S`,
-`EXCLUDE_TITLE_RE`.
+Settings can be changed with environment variables: `DEST`, `COOKIES`, `TOTAL_CAP_BYTES`, `MAX_PER_FOLDER`,
+`RUN_TIMEOUT_S`, `PAUSE_FROM`, `PAUSE_UNTIL`, `COOLDOWN_S`, `EXCLUDE_TITLE_RE`
+(set them with `systemctl edit youtube-top-playlists.service`, `Environment=...`).
 
 ## License
 

@@ -1,0 +1,27 @@
+# Keeps youtube_top_playlists.sh always running: starts it at boot once the
+# network and the array are up, and restarts it 10 minutes after every exit.
+# The script itself skips the daily pause, daily.sh, no-network times and the
+# cooldown after a complete run. See README: "YouTube Music: Top Playlists".
+# Installed with: systemctl link /home/leslie/scripts/youtube-top-playlists.service
+#                 systemctl enable --now youtube-top-playlists.service
+[Unit]
+Description=YouTube Music top playlists download (car SD card collection)
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/mnt/hdd-stripe
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=leslie
+Group=leslie
+Environment=HOME=/home/leslie
+ExecStart=/home/leslie/scripts/youtube_top_playlists.sh
+Restart=always
+RestartSec=10min
+Nice=10
+IOSchedulingClass=idle
+TimeoutStopSec=2min
+
+[Install]
+WantedBy=multi-user.target
